@@ -82,7 +82,9 @@ export async function startBridge(opts: BridgeOptions): Promise<BridgeHandle> {
     socketPath: paths.cliBridgeSocket,
     isBoundProject: cwdIsBoundProject,
   });
-  const orchestrator = createOrchestrator(channel, opts.cfg, opts.fallbackCwd, cliBridge);
+  const orchestrator = createOrchestrator(channel, opts.cfg, opts.fallbackCwd, cliBridge, {
+    getBotIdentity: () => channel.botIdentity,
+  });
   channel.on('message', orchestrator.onMessage);
   channel.on('cardAction', orchestrator.dispatcher.handle);
   // Cloud-doc comments: @bot in a doc comment (drive.notice.comment_add_v1) →

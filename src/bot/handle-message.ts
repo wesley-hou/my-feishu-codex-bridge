@@ -672,11 +672,21 @@ export function pickIdleSessions(
   return out;
 }
 
+export interface OrchestratorOptions {
+  /**
+   * The connected channel's bot identity. Used as a fallback when the SDK's
+   * normalized `mentionedBot` bit is false even though the message mentions
+   * this bot (observed after a long-connection reconnect with newer SDKs).
+   */
+  getBotIdentity?: () => { openId?: string; name?: string } | undefined;
+}
+
 export function createOrchestrator(
   channel: LarkChannel,
   cfg: AppConfig,
   fallbackCwd: string,
   cliBridge?: CliBridgeRuntimeHooks,
+  orchestratorOptions?: OrchestratorOptions,
 ): Orchestrator {
   /** Lazily-constructed backends by id — one instance per backend for the whole
    * bridge (mirrors the old single-instance shape; codex stays the default). */
@@ -918,11 +928,23 @@ export function createOrchestrator(
       log.info('intake', 'reject', { reason: 'duplicate', msgId: msg.messageId });
       return;
     }
+    const botIdentity = orchestratorOptions?.getBotIdentity?.();
+    const mentions = msg.mentions ?? [];
+    const botMentioned =
+      msg.mentionedBot ||
+      (botIdentity !== undefined &&
+        mentions.some(
+          (m) =>
+            (botIdentity.openId !== undefined && m.openId === botIdentity.openId) ||
+            (botIdentity.name !== undefined && m.name === botIdentity.name),
+        ));
     log.info('intake', 'recv', {
       chatType: msg.chatType,
       mentionedBot: msg.mentionedBot,
+      botMentioned,
       threadId: msg.threadId ?? null,
       preview: msg.content.slice(0, 40),
+      mentions: mentions.map((m) => ({ name: m.name, openId: m.openId, isBot: m.isBot })),
     });
 
     if (msg.chatType === 'p2p') {
@@ -943,7 +965,7 @@ export function createOrchestrator(
     const project = await getProjectByChatId(msg.chatId);
     // @门：没 @ 时只在「项目群 + 免@ 适用」才响应。免@默认开,但 multi 仅话题内、
     // single 整群;非项目群一律不响应非 @ 消息。
-    if (!msg.mentionedBot && !(project && shouldRespondWithoutMention(project, msg))) return;
+    if (!botMentioned && !(project && shouldRespondWithoutMention(project, msg))) return;
     if (!isChatAllowed(cfg, msg.chatId) || !isUserAllowedInProject(cfg, project, msg.senderId)) {
       log.info('intake', 'reject', { reason: 'not_allowed', chatId: msg.chatId.slice(-6) });
       return;
@@ -953,8 +975,8 @@ export function createOrchestrator(
     // the admin hasn't finished binding in DM yet). Don't run codex in the
     // fallback cwd for an unbound group — only nudge toward binding when @ed.
     if (!project) {
-      log.info('intake', 'unbound-group', { chatId: msg.chatId.slice(-6), atBot: msg.mentionedBot });
-      if (msg.mentionedBot) {
+      log.info('intake', 'unbound-group', { chatId: msg.chatId.slice(-6), atBot: botMentioned });
+      if (botMentioned) {
         await channel
           .send(
             msg.chatId,
