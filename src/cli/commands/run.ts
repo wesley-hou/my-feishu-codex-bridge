@@ -161,7 +161,23 @@ async function runSingle(botName?: string): Promise<void> {
   const fallbackCwd = process.env.FEISHU_CODEX_CWD || process.cwd();
   console.log('\n正在启动长连接 bot…');
   console.log('私聊我 `/new <名>` 建项目；在项目群里 @我 干活。Ctrl+C 退出。\n');
-  const handle = await startBridge({ cfg, appSecret: secret, fallbackCwd });
+  let requestStop: (() => void) | undefined;
+  const handle = await startBridge({
+    cfg,
+    appSecret: secret,
+    fallbackCwd,
+    onConnectionLost: () => {
+      // Graceful stop first; if teardown wedges, force an exit so launchd /
+      // the supervisor can bring up a fresh connection.
+      const hardExit = setTimeout(() => {
+        log.info('run', 'watchdog-hard-exit', {});
+        process.exit(1);
+      }, 20_000);
+      hardExit.unref();
+      if (requestStop) requestStop();
+      else process.kill(process.pid, 'SIGTERM');
+    },
+  });
   // 配置长连接需要 bridge 在线，启动后继续检查用户发布的订阅更新。
   void announceEventsWhenLive(ready);
 
@@ -245,6 +261,7 @@ async function runSingle(botName?: string): Promise<void> {
         process.exit(0);
       });
   };
+  requestStop = () => stop('SIGTERM');
   for (const sig of ['SIGINT', 'SIGTERM'] as const) {
     process.once(sig, () => stop(sig));
   }

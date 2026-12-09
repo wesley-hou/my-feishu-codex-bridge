@@ -7,6 +7,7 @@ import { createOrchestrator } from './handle-message';
 import { paths } from '../config/paths';
 import { listProjects } from '../project/registry';
 import { createCliBridgeService, shouldStartCliBridge } from '../cli-bridge';
+import { createWsWatchdog, type WsDownInfo } from './ws-watchdog';
 
 /** True when `cwd` is a registered project's working dir (or a subdir of one) —
  *  drives the 'bound_projects' notify scope. Trailing slashes normalized so
@@ -28,6 +29,12 @@ export interface BridgeOptions {
   appSecret: string;
   /** fallback cwd for groups that aren't registered projects. */
   fallbackCwd: string;
+  /**
+   * Called when the WS watchdog decides the long connection is unrecoverable.
+   * The host should stop/recycle this process (launchd KeepAlive or the
+   * supervisor restarts it). Omitted in tests/preview → log only.
+   */
+  onConnectionLost?: (info: WsDownInfo) => void;
 }
 
 export interface BridgeHandle {
@@ -47,6 +54,11 @@ export interface BridgeHandle {
  * share run state via the orchestrator. Long-connection is required for
  * `card.action.trigger` (lark-cli doesn't deliver it).
  */
+function envMs(name: string, fallback: number): number {
+  const raw = Number(process.env[name]);
+  return Number.isFinite(raw) && raw >= 0 ? raw : fallback;
+}
+
 export async function startBridge(opts: BridgeOptions): Promise<BridgeHandle> {
   const app = opts.cfg.accounts.app;
   const channel = createLarkChannel({
@@ -152,10 +164,26 @@ export async function startBridge(opts: BridgeOptions): Promise<BridgeHandle> {
   }
   log.info('ws', 'connected', { appId: app.id, fallbackCwd: opts.fallbackCwd });
 
+  // Stale-connection guard: the SDK reconnects internally, but after a sleep or
+  // network change it can loop on old IPs forever while the process stays alive
+  // (so launchd never restarts it). Recycle the process after a sustained
+  // reconnecting/failed period instead of staying silently deaf.
+  const watchdogMs = envMs('FEISHU_WS_WATCHDOG_MS', 5 * 60_000);
+  const watchdog = createWsWatchdog({
+    getStatus: () => channel.getConnectionStatus?.(),
+    graceMs: watchdogMs,
+    onRestart: (info) => {
+      log.info('ws', 'watchdog-restart', { ...info, graceMs: watchdogMs });
+      if (opts.onConnectionLost) opts.onConnectionLost(info);
+      else log.info('ws', 'watchdog-no-handler', { ...info });
+    },
+  });
+
   let closed = false;
   const shutdown = async (): Promise<void> => {
     if (closed) return;
     closed = true;
+    watchdog.stop();
     await orchestrator.shutdown();
     await cliBridge.shutdown().catch((err) => log.fail('cli-bridge', err, { phase: 'shutdown' }));
     await channel.disconnect().catch((err) => log.fail('ws', err, { phase: 'disconnect' }));
